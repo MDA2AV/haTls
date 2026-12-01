@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0
+obj-m := hatls.o
+hatls-y := main.o dev.o handshake.o record.o keys.o
+ccflags-y := -I$(src)/../include
