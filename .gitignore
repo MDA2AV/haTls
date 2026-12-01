@@ -1,0 +1,12 @@
+# Kbuild output
+module/*.o
+module/*.ko
+module/*.mod
+module/*.mod.c
+module/.*.cmd
+module/modules.order
+module/Module.symvers
+
+# Tools
+tools/hatls_server
+tools/goclient/hatls-goclient
