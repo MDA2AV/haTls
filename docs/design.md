@@ -12,11 +12,39 @@ A ULP on a listener needs a `clone()` hook. kTLS has none, so it can't sit on a 
 
 ## Where the handshake runs
 
-The handshake runs in the context of the application's first `recv()` or `send()` on the connection (a "pull" model):
-- There are no work items and no asynchronous socket lifetimes to get wrong.
-- The CPU time is charged to the application's process and cgroup, the same as kTLS decryption.
+v0 ran the handshake inside the application's first `recv()` or `send()` (a "pull" model). That was simple, but something had to call `recv()` for the handshake to move, and the wait for the signer blocked that call even on a non-blocking socket. An io_uring or epoll server can't afford either.
 
-The cost is that something has to call `recv()` or `send()` for the handshake to move. Event-driven servers wait for `EPOLLIN`, which the ClientHello triggers, so they already do. `poll()` also reports `EPOLLIN` when plaintext is buffered in haTls rather than in TCP.
+v1 runs it on a work item of the connection's own (a "push" model):
+
+- `accept()` hands the connection out, and haTls takes over three of its TCP callbacks: data ready, write space and state change. Each one only schedules the work (they run in softirq context with the socket spinlock held). The signer's answer schedules it too, and so does a timer at the signer's deadline.
+- Each run goes as far as the handshake can without waiting: `WAIT_CH`, `WAIT_SIGN`, `SEND_FLIGHT`, `WAIT_FIN`, then `OPEN` or `BROKEN`. A step that needs bytes, an answer or room in TCP returns `-EAGAIN`, and the run ends. The next run picks up where it stopped.
+- The handshake doesn't start before `accept()`. Until then the child socket has no `struct socket`, and TCP's send path dereferences it when its buffer is full. The ClientHello waits in TCP's queue, which costs nothing.
+- When the handshake ends, the work wakes everyone waiting on the socket with `EPOLLIN | EPOLLOUT`. `recv()` and `send()` never drive the handshake; they wait for its end.
+- The CPU time is no longer charged to the application but to a kworker on the CPU that received the packet, which keeps the work next to the socket's data.
+
+One detail mattered for latency: TLS servers usually send a NewSessionTicket right after the client's Finished, and the client's TCP ACK rides along with it. A client with Nagle's algorithm on (Python's sockets, for one) holds its first request back until that ACK. haTls has no tickets yet, so when the handshake opens it ACKs straight away (`tcp_sock_set_quickack()`). Without that, every request from such a client waited 40 ms for TCP's delayed-ACK timer.
+
+## Never blocking
+
+The rule: no lock in haTls is held across a wait, and nothing waits inside the kernel on the application's behalf.
+
+- **Reads** take what TCP has, up to the end of the current record, and keep a partial record in the socket's buffer. haTls then sets TCP's receive low-water mark (`sk_rcvlowat`) to the bytes the record still needs. TCP calls the data-ready callback only once that many bytes are queued, so neither a reader nor the handshake is woken for every segment of a 16 KB record. `poll()` uses the same number: readable means plaintext, a whole record, an end or an error, never just "TCP has bytes".
+- **Writes** seal records into a small queue, one full record plus room for a KeyUpdate and an alert, and hand it to TCP with `MSG_DONTWAIT`. A new data record is sealed only when the queue is empty, so TCP's send buffer is all the buffering there is. What TCP has no room for stays queued, and the write-space callback pushes it: the application may have nothing more to send and never come back. One exception: if a blocking `send()` is already waiting for room, the callback leaves the push to it. Otherwise the work would take the room first, the writer would find TCP full again, and the connection would idle until the peer's delayed ACK.
+- **KeyUpdate** is answered from the receive side. Our KeyUpdate is queued at once if there is room, or owed until there is, and it always goes out before our next application data.
+- **`shutdown()` and `close()`** hand the queued records and close_notify to TCP without waiting. TCP's FIN must not overtake records the application already sent, and `close()` from an io_uring loop must not block it, so haTls stretches TCP's send buffer for those few bytes.
+- **Waiting.** A blocking `recv()` or `send()` sleeps on the socket's wait queue for the condition `poll()` checks, outside every haTls lock, honouring `SO_RCVTIMEO`/`SO_SNDTIMEO` and signals. A non-blocking call gets `-EAGAIN`.
+
+## io_uring
+
+io_uring first tries an operation non-blocking (`MSG_DONTWAIT`, `IOCB_NOWAIT`). On `-EAGAIN` it arms a poll on the file and retries when woken. If a file can't do non-blocking, io_uring hands the operation to an io-wq worker thread, which blocks for it. So proper io_uring support means three things:
+
+1. **Honest `-EAGAIN`s.** Every socket call returns at once. `/dev/hatls` implements `read_iter`/`write_iter`, honours `IOCB_NOWAIT` and sets `FMODE_NOWAIT`, so reading signature requests never needs a worker either. One read returns as many requests as fit.
+2. **An exact `poll()`.** A wakeup that carries `EPOLLIN` makes io_uring retry the receive without asking `poll()` again. Every spurious one costs a retry, which is why the low-water mark matters.
+3. **Wakeups for every change of state:** TCP data or room (TCP's callbacks), the end of the handshake (the work), and a signature request (the signer's wait queue).
+
+The test server `tools/hatls_uring.c` uses one thread and one ring for everything: multishot accept, multishot recv into provided buffers, sends, the signer's reads and writes, and timeouts for a slow signer. The tests check that it never starts an io-wq worker.
+
+`IORING_OP_SEND_ZC` is refused with `-EOPNOTSUPP`. TCP clears `SOCK_SUPPORT_ZC` on every socket that gets a ULP, kTLS included, and rightly so: TLS puts ciphertext on the wire, never the caller's pages, so there is nothing to send in place. A plain send costs the same here, because the plaintext is copied during encryption anyway.
 
 ## The private key stays in userspace
 
@@ -41,10 +69,9 @@ The reasons:
 
 Roughly in this order:
 
-1. **Non-blocking and io_uring.** Return `-EAGAIN` while the signer works and wake the socket when it answers. Keep a partly sent record and push it from `sk_write_space`.
-2. **ALPN and SNI.** A protocol list on the config and a `getsockopt` for the result, then one certificate per server name. This is what h2 needs.
-3. **HelloRetryRequest and P-256 key exchange**, so every TLS 1.3 client connects.
-4. **AES-256-GCM and ChaCha20-Poly1305.**
-5. **Zero copy.** Decrypt from the TCP receive queue straight into the user's buffer, encrypt into pages spliced into skbs, and stop keeping 64 KB per connection. Then benchmark against kTLS and OpenSSL.
-6. **Session tickets** (resumption) and **IPv6**.
-7. **Hardening.** Build the parser in userspace and fuzz it, run tlsfuzzer against the VM, and use a KASAN kernel.
+1. **ALPN and SNI.** A protocol list on the config and a `getsockopt` for the result, then one certificate per server name. This is what h2 needs.
+2. **HelloRetryRequest and P-256 key exchange**, so every TLS 1.3 client connects.
+3. **AES-256-GCM and ChaCha20-Poly1305.**
+4. **Fewer copies.** Decrypt from TCP's receive queue straight into the user's buffer and encrypt into pages handed to TCP, which also drops the 64 KB of buffers per connection. Then benchmark against kTLS and OpenSSL.
+5. **Session tickets** (resumption), which also bring the ACK of the client's Finished back for free, and **IPv6**.
+6. **Hardening.** Build the parser in userspace and fuzz it, run tlsfuzzer against the VM, use a KASAN and lockdep kernel, and add a handshake deadline for clients that stop halfway.

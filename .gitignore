@@ -9,4 +9,8 @@ module/Module.symvers
 
 # Tools
 tools/hatls_server
+tools/hatls_uring
 tools/goclient/hatls-goclient
+
+# Python
+__pycache__/

@@ -9,10 +9,17 @@ all: module tools
 module:
 	$(MAKE) -C $(KDIR) M=$(CURDIR)/module W=1 modules
 
-tools: tools/hatls_server tools/goclient/hatls-goclient
+tools: tools/hatls_server tools/hatls_uring tools/goclient/hatls-goclient
 
-tools/hatls_server: tools/hatls_server.c include/hatls.h
-	$(CC) $(TOOL_CFLAGS) -Iinclude -o $@ $< -lcrypto -lpthread
+SIGNER := tools/signer.c tools/signer.h include/hatls.h
+
+# A thread per connection, blocking read()/write().
+tools/hatls_server: tools/hatls_server.c $(SIGNER)
+	$(CC) $(TOOL_CFLAGS) -Iinclude -o $@ $< tools/signer.c -lcrypto -lpthread
+
+# One thread, one io_uring: connections and the signer.
+tools/hatls_uring: tools/hatls_uring.c $(SIGNER)
+	$(CC) $(TOOL_CFLAGS) -Iinclude -o $@ $< tools/signer.c -lcrypto -luring
 
 # Go's own TLS stack, a second client implementation for the tests.
 tools/goclient/hatls-goclient: tools/goclient/main.go tools/goclient/go.mod
@@ -36,6 +43,6 @@ check:
 
 clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR)/module clean
-	rm -f tools/hatls_server tools/goclient/hatls-goclient
+	rm -f tools/hatls_server tools/hatls_uring tools/goclient/hatls-goclient
 
 .PHONY: all module tools vm-test vm-shell check clean

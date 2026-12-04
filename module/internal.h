@@ -7,13 +7,14 @@
 #ifndef HATLS_INTERNAL_H
 #define HATLS_INTERNAL_H
 
-#include <linux/completion.h>
+#include <linux/atomic.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/rcupdate.h>
 #include <linux/refcount.h>
 #include <linux/spinlock.h>
 #include <linux/wait.h>
+#include <linux/workqueue.h>
 #include <crypto/aead.h>
 #include <crypto/sha2.h>
 #include <net/inet_connection_sock.h>
@@ -30,8 +31,14 @@
 #define HATLS_HASH_LEN		SHA256_DIGEST_SIZE
 #define HATLS_MAX_HS_MSG	16384			/* largest handshake message */
 #define HATLS_RXBUF		(HATLS_REC_HDR + HATLS_MAX_CIPHER)
-#define HATLS_TXBUF		(HATLS_REC_HDR + HATLS_MAX_PLAIN + 1 + HATLS_TAG_LEN)
-#define HATLS_SIGN_TIMEOUT	(10 * HZ)
+/* A sealed record with a full 2^14 bytes of content. */
+#define HATLS_MAX_RECORD	(HATLS_REC_HDR + HATLS_MAX_PLAIN + 1 + HATLS_TAG_LEN)
+/*
+ * The TX queue holds one full record plus room for the small records that
+ * may have to go out behind it: ServerHello and ChangeCipherSpec ahead of
+ * the first handshake record, a KeyUpdate, an alert.
+ */
+#define HATLS_TXBUF		(HATLS_MAX_RECORD + 256)
 
 enum {
 	TLS_CT_CCS = 20,
@@ -61,6 +68,7 @@ enum {
 	ALERT_DECRYPT_ERROR = 51,
 	ALERT_PROTOCOL_VERSION = 70,
 	ALERT_INTERNAL_ERROR = 80,
+	ALERT_USER_CANCELED = 90,
 	ALERT_MISSING_EXTENSION = 109,
 };
 
@@ -74,7 +82,7 @@ struct hatls_cfg {
 	u32 cert_msg_len;
 	u16 sig_scheme;
 
-	spinlock_t sign_lock;		/* the lists and signer_gone */
+	spinlock_t sign_lock;		/* the lists, signer_gone, every sign */
 	struct list_head pending;	/* not read by the signer yet */
 	struct list_head inflight;	/* read, waiting for the answer */
 	wait_queue_head_t signer_wq;
@@ -82,10 +90,23 @@ struct hatls_cfg {
 	bool signer_gone;
 };
 
-/* A signature request, embedded in the handshake state. */
+enum hatls_sign_state {
+	HATLS_SIGN_IDLE,		/* not asked, or taken back */
+	HATLS_SIGN_QUEUED,		/* on pending or inflight */
+	HATLS_SIGN_DONE,		/* answered: err and sig are set */
+};
+
+struct hatls_ctx;
+
+/*
+ * A signature request, embedded in the handshake state. Its fields after
+ * @owner belong to sign_lock while it is queued.
+ */
 struct hatls_sign {
 	struct list_head node;
-	struct completion done;
+	struct hatls_ctx *owner;	/* its work runs when the answer comes */
+	unsigned long deadline;		/* jiffies */
+	enum hatls_sign_state state;
 	u64 id;
 	u16 scheme;
 	int err;
@@ -104,6 +125,15 @@ struct hatls_dir {
 	bool on;			/* records are encrypted */
 };
 
+/* How far the server's first flight has been queued. */
+enum hatls_flight {
+	FLIGHT_SERVER_HELLO,
+	FLIGHT_CCS,			/* middlebox compatibility, RFC 8446 D.4 */
+	FLIGHT_KEYS,			/* switch to the handshake keys */
+	FLIGHT_ENCRYPTED,		/* EncryptedExtensions .. Finished */
+	FLIGHT_DONE,
+};
+
 /* Lives only while the handshake runs. */
 struct hatls_hs {
 	struct sha256_state transcript;
@@ -115,8 +145,10 @@ struct hatls_hs {
 	u8 client_fin[HATLS_HASH_LEN];	/* the Finished we expect */
 	u8 session_id[32];
 	u8 session_id_len;
+	enum hatls_flight stage;
 	u8 *flight;			/* EncryptedExtensions..Finished */
 	u32 flight_len;
+	u32 flight_off;			/* bytes of it already queued */
 	u8 sh[128];			/* ServerHello */
 	u32 sh_len;
 	struct hatls_sign sign;
@@ -128,6 +160,7 @@ enum hatls_state {
 	HATLS_LISTENER,		/* listening socket: hands its config to children */
 	HATLS_WAIT_CH,		/* waiting for ClientHello */
 	HATLS_WAIT_SIGN,	/* waiting for the signer */
+	HATLS_SEND_FLIGHT,	/* queueing ServerHello .. Finished */
 	HATLS_WAIT_FIN,		/* waiting for the client's Finished */
 	HATLS_OPEN,		/* handshake done, plaintext flows */
 	HATLS_BROKEN,		/* failed; ctx->err says why */
@@ -135,30 +168,48 @@ enum hatls_state {
 
 struct hatls_ctx {
 	struct rcu_head rcu;
+	struct sock *sk;
 	struct hatls_cfg *cfg;
 	enum hatls_state state;
 	int err;			/* sticky error once broken */
 	u8 alert;			/* alert to send when failing */
 	bool send_alert;
 
-	struct mutex hs_lock;		/* runs the handshake */
+	/*
+	 * The kernel's side of the connection: it runs the handshake and
+	 * pushes queued records when TCP has room, with no help from the
+	 * application. TCP's callbacks and the signer schedule it.
+	 */
+	struct delayed_work work;
+	bool started;			/* callbacks installed */
+	bool dead;			/* closing: nothing may schedule work */
+	void (*saved_data_ready)(struct sock *sk);
+	void (*saved_write_space)(struct sock *sk);
+	void (*saved_state_change)(struct sock *sk);
+
+	/* None of the three is ever held while waiting for the network. */
+	struct mutex hs_lock;		/* the handshake */
 	struct mutex rx_lock;		/* rx side once open */
-	struct mutex tx_lock;		/* tx side once open */
+	struct mutex tx_lock;		/* the tx queue */
 
 	struct hatls_hs *hs;
 
 	struct hatls_dir rx;
 	u8 *rxbuf;
 	u32 rx_have;			/* bytes of the record being read */
+	u32 rx_need;			/* bytes TCP must still bring for it */
 	u32 pt_off;			/* undelivered plaintext in rxbuf */
 	u32 pt_len;
 	bool rx_closed;			/* close_notify or FIN seen */
 
 	struct hatls_dir tx;
-	u8 *txbuf;
-	u32 tx_off;			/* encrypted bytes TCP hasn't taken */
+	u8 *txbuf;			/* sealed records TCP hasn't taken */
+	u32 tx_off;
 	u32 tx_end;
-	bool tx_closed;			/* close_notify sent */
+	bool tx_pending;		/* records queued, or a KeyUpdate owed */
+	atomic_t tx_waiters;		/* send() calls sleeping for TCP room */
+	bool tx_key_update;		/* the peer asked for our KeyUpdate */
+	bool tx_closed;			/* close_notify or a fatal alert queued */
 };
 
 static inline struct hatls_ctx *hatls_ctx(const struct sock *sk)
@@ -167,6 +218,11 @@ static inline struct hatls_ctx *hatls_ctx(const struct sock *sk)
 	return (__force struct hatls_ctx *)inet_csk(sk)->icsk_ulp_data;
 }
 
+/* main.c */
+extern unsigned int hatls_sign_timeout_ms;
+void hatls_kick(struct hatls_ctx *ctx);
+void hatls_kick_later(struct hatls_ctx *ctx, unsigned long delay);
+
 /* dev.c */
 int hatls_dev_init(void);
 void hatls_dev_exit(void);
@@ -174,7 +230,7 @@ struct hatls_cfg *hatls_cfg_from_fd(int fd);
 bool hatls_cfg_tryget(struct hatls_cfg *cfg);
 void hatls_cfg_put(struct hatls_cfg *cfg);
 int hatls_sign_submit(struct hatls_cfg *cfg, struct hatls_sign *s);
-int hatls_sign_wait(struct hatls_cfg *cfg, struct hatls_sign *s);
+int hatls_sign_result(struct hatls_cfg *cfg, struct hatls_sign *s);
 void hatls_sign_cancel(struct hatls_cfg *cfg, struct hatls_sign *s);
 
 /* keys.c */
@@ -192,19 +248,20 @@ extern const u8 hatls_empty_hash[HATLS_HASH_LEN];
 int hatls_alert(struct hatls_ctx *ctx, u8 alert);
 int hatls_set_key(struct hatls_dir *d, const u8 secret[HATLS_HASH_LEN]);
 void hatls_dir_free(struct hatls_dir *d);
-int hatls_flush(struct sock *sk, struct hatls_ctx *ctx, int flags);
-int hatls_send_record(struct sock *sk, struct hatls_ctx *ctx, u8 type,
-		      const u8 *data, u32 len, int flags);
-int hatls_send_data(struct sock *sk, struct hatls_ctx *ctx,
-		    struct iov_iter *from, size_t len, int flags, size_t *sent);
-int hatls_send_alert(struct sock *sk, struct hatls_ctx *ctx, u8 alert, int flags);
-int hatls_read_record(struct sock *sk, struct hatls_ctx *ctx, int flags,
+int hatls_tx_record(struct hatls_ctx *ctx, u8 type, const u8 *data, u32 len);
+int hatls_tx_data(struct hatls_ctx *ctx, struct iov_iter *from, u32 len);
+int hatls_tx_flush(struct sock *sk, struct hatls_ctx *ctx, int flags);
+int hatls_tx_push(struct sock *sk, struct hatls_ctx *ctx, int flags);
+void hatls_tx_alert(struct sock *sk, struct hatls_ctx *ctx, u8 alert);
+int hatls_read_record(struct sock *sk, struct hatls_ctx *ctx,
 		      u8 *type, u8 **data, u32 *len);
+bool hatls_rx_ready(const struct sock *sk, const struct hatls_ctx *ctx);
 int hatls_peer_alert(struct hatls_ctx *ctx, const u8 *data, u32 len);
 
 /* handshake.c */
-int hatls_handshake(struct sock *sk, struct hatls_ctx *ctx, int flags);
+void hatls_handshake(struct sock *sk, struct hatls_ctx *ctx);
 int hatls_key_update(struct sock *sk, struct hatls_ctx *ctx, const u8 *msg, u32 len);
+int hatls_tx_key_update(struct hatls_ctx *ctx);
 void hatls_hs_free(struct hatls_ctx *ctx);
 
 #endif /* HATLS_INTERNAL_H */
