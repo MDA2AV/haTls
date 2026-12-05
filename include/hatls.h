@@ -6,13 +6,19 @@
  *
  *  1. open("/dev/hatls") and pass the certificate chain with
  *     HATLS_IOC_SET_CERT. The private key never enters the kernel: when a
- *     handshake needs a signature, read() on that fd returns a
- *     struct hatls_sign_req and the server write()s a struct hatls_sign_resp.
+ *     handshake needs a signature, read() on that fd returns one or more
+ *     struct hatls_sign_req and the server write()s a struct hatls_sign_resp
+ *     for each, one per write(). read() and write() honour O_NONBLOCK and
+ *     io_uring's non-blocking attempts, and poll() reports EPOLLIN when a
+ *     request is waiting. An answer must come within the module parameter
+ *     sign_timeout_ms (10 s by default) or the handshake fails.
  *  2. On the listening socket, before listen():
  *       setsockopt(fd, SOL_TCP, TCP_ULP, "hatls", sizeof("hatls"));
  *       setsockopt(fd, SOL_HATLS, HATLS_CONFIG, &devfd, sizeof(devfd));
- *  3. Every accepted socket speaks TLS. recv() and send() carry plaintext.
- *     The handshake runs inside the first recv() or send().
+ *  3. Every accepted socket speaks TLS. The kernel runs the handshake on its
+ *     own from accept() on. recv() and send() carry plaintext and wait for
+ *     the handshake to end (non-blocking: EAGAIN), and poll(), epoll and
+ *     io_uring report the socket readable when there is plaintext.
  */
 #ifndef _UAPI_HATLS_H
 #define _UAPI_HATLS_H

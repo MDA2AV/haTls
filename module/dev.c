@@ -4,6 +4,11 @@
  * and the channel to its signer. The private key stays in the process that
  * holds the fd: for each handshake the kernel hands it a transcript hash
  * through read() and takes the signature back through write().
+ *
+ * Nothing waits on the signer in the kernel. A handshake queues its request
+ * and goes back to its work item; the answer schedules that work again. A
+ * signer can be a blocking thread, an epoll loop or io_uring: read() and
+ * write() honour O_NONBLOCK and IOCB_NOWAIT, and poll() works.
  */
 #include <linux/file.h>
 #include <linux/fs.h>
@@ -11,6 +16,7 @@
 #include <linux/poll.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/uio.h>
 #include <linux/unaligned.h>
 
 #include "internal.h"
@@ -56,44 +62,54 @@ int hatls_sign_submit(struct hatls_cfg *cfg, struct hatls_sign *s)
 {
 	int err = 0;
 
-	reinit_completion(&s->done);
 	spin_lock(&cfg->sign_lock);
 	if (cfg->signer_gone) {
 		err = -EPIPE;
 	} else {
 		s->id = ++cfg->next_id;
+		s->err = 0;
+		s->state = HATLS_SIGN_QUEUED;
 		list_add_tail(&s->node, &cfg->pending);
 	}
 	spin_unlock(&cfg->sign_lock);
 	if (!err)
-		wake_up_interruptible(&cfg->signer_wq);
+		wake_up_interruptible_poll(&cfg->signer_wq, EPOLLIN | EPOLLRDNORM);
 	return err;
 }
 
-/*
- * Waits for the signature. A signal leaves the request queued, so the
- * next call waits again; a timeout takes it back.
- */
-int hatls_sign_wait(struct hatls_cfg *cfg, struct hatls_sign *s)
+/* The answer: 0 or the signer's error once it came, -EAGAIN until then. */
+int hatls_sign_result(struct hatls_cfg *cfg, struct hatls_sign *s)
 {
-	long t = wait_for_completion_interruptible_timeout(&s->done,
-							   HATLS_SIGN_TIMEOUT);
+	int err;
 
-	if (t > 0)
-		return s->err;
-	if (t < 0)
-		return t;
-
-	hatls_sign_cancel(cfg, s);
-	return completion_done(&s->done) ? s->err : -ETIMEDOUT;
+	spin_lock(&cfg->sign_lock);
+	err = s->state == HATLS_SIGN_DONE ? s->err : -EAGAIN;
+	spin_unlock(&cfg->sign_lock);
+	return err;
 }
 
+/* Takes a request back; an answer that comes later finds nothing. */
 void hatls_sign_cancel(struct hatls_cfg *cfg, struct hatls_sign *s)
 {
 	spin_lock(&cfg->sign_lock);
-	if (!list_empty(&s->node))
+	if (s->state == HATLS_SIGN_QUEUED) {
 		list_del_init(&s->node);
+		s->state = HATLS_SIGN_IDLE;
+	}
 	spin_unlock(&cfg->sign_lock);
+}
+
+/*
+ * Records the answer and schedules the handshake that asked for it.
+ * Called with sign_lock held, which hatls_stop() relies on.
+ */
+static void hatls_sign_done(struct hatls_sign *s, int err)
+{
+	list_del_init(&s->node);
+	s->err = err;
+	s->state = HATLS_SIGN_DONE;
+	if (!READ_ONCE(s->owner->dead))
+		hatls_kick(s->owner);
 }
 
 static int hatls_open(struct inode *inode, struct file *file)
@@ -109,6 +125,8 @@ static int hatls_open(struct inode *inode, struct file *file)
 	INIT_LIST_HEAD(&cfg->inflight);
 	init_waitqueue_head(&cfg->signer_wq);
 	file->private_data = cfg;
+	/* read() and write() honour IOCB_NOWAIT: io_uring needn't punt. */
+	file->f_mode |= FMODE_NOWAIT;
 	return 0;
 }
 
@@ -116,11 +134,8 @@ static void hatls_fail_all(struct list_head *list, int err)
 {
 	struct hatls_sign *s, *tmp;
 
-	list_for_each_entry_safe(s, tmp, list, node) {
-		list_del_init(&s->node);
-		s->err = err;
-		complete(&s->done);
-	}
+	list_for_each_entry_safe(s, tmp, list, node)
+		hatls_sign_done(s, err);
 }
 
 static int hatls_release(struct inode *inode, struct file *file)
@@ -227,48 +242,76 @@ static long hatls_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	}
 }
 
-/* Hands the next signature request to the signer. */
-static ssize_t hatls_read(struct file *file, char __user *buf, size_t len,
-			  loff_t *ppos)
+/* A request the signer couldn't take (its buffer faulted) goes back first. */
+static void hatls_sign_unread(struct hatls_cfg *cfg, u64 id)
 {
-	struct hatls_cfg *cfg = file->private_data;
-	struct hatls_sign_req req = {};
 	struct hatls_sign *s;
 
-	if (len < sizeof(req))
+	spin_lock(&cfg->sign_lock);
+	list_for_each_entry(s, &cfg->inflight, node) {
+		if (s->id == id) {
+			list_move(&s->node, &cfg->pending);
+			break;
+		}
+	}
+	spin_unlock(&cfg->sign_lock);
+}
+
+/*
+ * Hands signature requests to the signer, as many whole ones as fit.
+ * Waits for one unless the file is non-blocking or the caller can't wait
+ * (IOCB_NOWAIT: io_uring then waits on poll instead of a thread).
+ */
+static ssize_t hatls_read_iter(struct kiocb *iocb, struct iov_iter *to)
+{
+	struct file *file = iocb->ki_filp;
+	struct hatls_cfg *cfg = file->private_data;
+	struct hatls_sign_req req;
+	ssize_t done = 0;
+
+	if (iov_iter_count(to) < sizeof(req))
 		return -EINVAL;
 
 	for (;;) {
-		spin_lock(&cfg->sign_lock);
-		s = list_first_entry_or_null(&cfg->pending, struct hatls_sign, node);
-		if (s) {
-			list_move_tail(&s->node, &cfg->inflight);
-			req.id = s->id;
-			req.sig_scheme = s->scheme;
-			req.hash_len = HATLS_HASH_LEN;
-			memcpy(req.hash, s->hash, HATLS_HASH_LEN);
+		while (iov_iter_count(to) >= sizeof(req)) {
+			struct hatls_sign *s;
+
+			memset(&req, 0, sizeof(req));
+			spin_lock(&cfg->sign_lock);
+			s = list_first_entry_or_null(&cfg->pending,
+						     struct hatls_sign, node);
+			if (s) {
+				list_move_tail(&s->node, &cfg->inflight);
+				req.id = s->id;
+				req.sig_scheme = s->scheme;
+				req.hash_len = HATLS_HASH_LEN;
+				memcpy(req.hash, s->hash, HATLS_HASH_LEN);
+			}
+			spin_unlock(&cfg->sign_lock);
+			if (!s)
+				break;
+			if (copy_to_iter(&req, sizeof(req), to) != sizeof(req)) {
+				hatls_sign_unread(cfg, req.id);
+				return done ?: -EFAULT;
+			}
+			done += sizeof(req);
 		}
-		spin_unlock(&cfg->sign_lock);
-		if (s)
-			break;
-		if (file->f_flags & O_NONBLOCK)
+		if (done)
+			return done;
+		if ((iocb->ki_flags & IOCB_NOWAIT) || (file->f_flags & O_NONBLOCK))
 			return -EAGAIN;
 		if (wait_event_interruptible(cfg->signer_wq,
-					     !list_empty(&cfg->pending)))
+					     !list_empty_careful(&cfg->pending)))
 			return -ERESTARTSYS;
 	}
-
-	if (copy_to_user(buf, &req, sizeof(req)))
-		return -EFAULT;
-	return sizeof(req);
 }
 
-/* Takes a signature back and wakes the handshake that asked for it. */
-static ssize_t hatls_write(struct file *file, const char __user *buf,
-			   size_t len, loff_t *ppos)
+/* Takes one signature back and schedules the handshake that asked for it. */
+static ssize_t hatls_write_iter(struct kiocb *iocb, struct iov_iter *from)
 {
 	const size_t head = offsetof(struct hatls_sign_resp, sig);
-	struct hatls_cfg *cfg = file->private_data;
+	struct hatls_cfg *cfg = iocb->ki_filp->private_data;
+	size_t len = iov_iter_count(from);
 	struct hatls_sign *s, *found = NULL;
 	struct hatls_sign_resp *resp;
 	ssize_t ret;
@@ -278,7 +321,7 @@ static ssize_t hatls_write(struct file *file, const char __user *buf,
 	resp = kzalloc(sizeof(*resp), GFP_KERNEL);
 	if (!resp)
 		return -ENOMEM;
-	if (copy_from_user(resp, buf, len)) {
+	if (copy_from_iter(resp, len, from) != len) {
 		ret = -EFAULT;
 		goto out;
 	}
@@ -295,11 +338,9 @@ static ssize_t hatls_write(struct file *file, const char __user *buf,
 		}
 	}
 	if (found) {
-		list_del_init(&found->node);
 		found->sig_len = resp->sig_len;
 		memcpy(found->sig, resp->sig, resp->sig_len);
-		found->err = resp->sig_len ? 0 : -EKEYREJECTED;
-		complete(&found->done);
+		hatls_sign_done(found, resp->sig_len ? 0 : -EKEYREJECTED);
 	}
 	spin_unlock(&cfg->sign_lock);
 	ret = found ? len : -ENOENT;
@@ -311,17 +352,20 @@ out:
 static __poll_t hatls_dev_poll(struct file *file, poll_table *wait)
 {
 	struct hatls_cfg *cfg = file->private_data;
+	__poll_t mask = EPOLLOUT | EPOLLWRNORM;		/* write never waits */
 
 	poll_wait(file, &cfg->signer_wq, wait);
-	return list_empty(&cfg->pending) ? 0 : EPOLLIN | EPOLLRDNORM;
+	if (!list_empty_careful(&cfg->pending))
+		mask |= EPOLLIN | EPOLLRDNORM;
+	return mask;
 }
 
 static const struct file_operations hatls_fops = {
 	.owner		= THIS_MODULE,
 	.open		= hatls_open,
 	.release	= hatls_release,
-	.read		= hatls_read,
-	.write		= hatls_write,
+	.read_iter	= hatls_read_iter,
+	.write_iter	= hatls_write_iter,
 	.poll		= hatls_dev_poll,
 	.unlocked_ioctl	= hatls_ioctl,
 	.compat_ioctl	= compat_ptr_ioctl,

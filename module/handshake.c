@@ -4,15 +4,20 @@
  * needs: TLS_AES_128_GCM_SHA256, X25519, one certificate chain. There is no
  * HelloRetryRequest, no PSK or resumption, and no client certificates.
  *
- * It runs inside the first recv() or send() on the socket:
+ * It runs on the connection's work item, never in the application's calls,
+ * and never waits: each step goes as far as it can and returns -EAGAIN when
+ * it needs something that isn't there yet. Whatever brings it (TCP data,
+ * the signer's answer, room in TCP's send buffer, a timeout) schedules the
+ * work again, and the step picks up where it stopped.
  *
- *   WAIT_CH    read ClientHello, pick keys, queue the CertificateVerify
- *              signature for the signer
- *   WAIT_SIGN  wait for the signer, then send ServerHello, (a compatibility
- *              ChangeCipherSpec), EncryptedExtensions, Certificate,
- *              CertificateVerify and Finished
- *   WAIT_FIN   read and check the client's Finished
- *   OPEN       application data
+ *   WAIT_CH      read ClientHello, pick keys, ask the signer for the
+ *                CertificateVerify signature
+ *   WAIT_SIGN    wait for the signer (at most sign_timeout_ms)
+ *   SEND_FLIGHT  queue ServerHello, (a compatibility ChangeCipherSpec),
+ *                EncryptedExtensions, Certificate, CertificateVerify and
+ *                Finished, as fast as TCP takes them
+ *   WAIT_FIN     read and check the client's Finished
+ *   OPEN         application data
  */
 #include <linux/random.h>
 #include <linux/slab.h>
@@ -245,10 +250,10 @@ static int hs_start(struct hatls_ctx *ctx)
 
 	hs = kvzalloc(sizeof(*hs), GFP_KERNEL);
 	if (!hs)
-		return -ENOMEM;
+		return hs_internal(ctx, -ENOMEM);
 	sha256_init(&hs->transcript);
 	INIT_LIST_HEAD(&hs->sign.node);
-	init_completion(&hs->sign.done);
+	hs->sign.owner = ctx;
 	ctx->hs = hs;
 	return 0;
 }
@@ -256,9 +261,9 @@ static int hs_start(struct hatls_ctx *ctx)
 /*
  * Reads records until a whole handshake message is buffered at hs->msg.
  * A middlebox-compatibility ChangeCipherSpec (RFC 8446, D.4) is dropped.
+ * Returns -EAGAIN while the message is still on its way.
  */
-static int hs_read_msg(struct sock *sk, struct hatls_ctx *ctx, int flags,
-		       u8 *type, u32 *len)
+static int hs_read_msg(struct sock *sk, struct hatls_ctx *ctx, u8 *type, u32 *len)
 {
 	struct hatls_hs *hs = ctx->hs;
 
@@ -279,7 +284,7 @@ static int hs_read_msg(struct sock *sk, struct hatls_ctx *ctx, int flags,
 			}
 		}
 
-		err = hatls_read_record(sk, ctx, flags, &ct, &data, &n);
+		err = hatls_read_record(sk, ctx, &ct, &data, &n);
 		if (err == 1)
 			return -ECONNRESET;
 		if (err)
@@ -342,13 +347,14 @@ static u32 build_server_hello(struct hatls_hs *hs, const u8 pub[CURVE25519_KEY_S
 	return p - hs->sh;
 }
 
-static int hs_client_hello(struct sock *sk, struct hatls_ctx *ctx, int flags)
+static int hs_client_hello(struct sock *sk, struct hatls_ctx *ctx)
 {
 	static const u8 ee[] = { HS_ENCRYPTED_EXTENSIONS, 0, 0, 2, 0, 0 };
 	u8 priv[CURVE25519_KEY_SIZE], pub[CURVE25519_KEY_SIZE];
 	u8 shared[CURVE25519_KEY_SIZE];
 	u8 zero[HATLS_HASH_LEN] = {}, early[HATLS_HASH_LEN];
 	u8 derived[HATLS_HASH_LEN], h[HATLS_HASH_LEN];
+	unsigned long timeout;
 	struct client_hello ch = {};
 	struct hatls_cfg *cfg;
 	struct hatls_hs *hs;
@@ -363,7 +369,7 @@ static int hs_client_hello(struct sock *sk, struct hatls_ctx *ctx, int flags)
 	hs = ctx->hs;
 	cfg = ctx->cfg;
 
-	err = hs_read_msg(sk, ctx, flags, &type, &len);
+	err = hs_read_msg(sk, ctx, &type, &len);
 	if (err)
 		return err;
 	/* Nothing may follow ClientHello before the keys change. */
@@ -423,11 +429,15 @@ static int hs_client_hello(struct sock *sk, struct hatls_ctx *ctx, int flags)
 	/* CertificateVerify covers the transcript so far: ask the signer. */
 	hatls_transcript_hash(&hs->transcript, hs->sign.hash);
 	hs->sign.scheme = cfg->sig_scheme;
+	timeout = msecs_to_jiffies(READ_ONCE(hatls_sign_timeout_ms));
+	hs->sign.deadline = jiffies + timeout;
 	err = hatls_sign_submit(cfg, &hs->sign);
 	if (err) {
 		err = hs_internal(ctx, err);
 		goto out;
 	}
+	/* The answer schedules the work; this makes sure it runs anyway. */
+	hatls_kick_later(ctx, timeout);
 	ctx->state = HATLS_WAIT_SIGN;
 out:
 	memzero_explicit(priv, sizeof(priv));
@@ -437,18 +447,33 @@ out:
 	return err;
 }
 
-static int hs_server_flight(struct sock *sk, struct hatls_ctx *ctx)
+/*
+ * Once the signer has answered: CertificateVerify, Finished and the
+ * application traffic secrets. Until then, -EAGAIN; after the deadline,
+ * the handshake fails.
+ */
+static int hs_signed(struct sock *sk, struct hatls_ctx *ctx)
 {
-	static const u8 ccs = 1;
 	struct hatls_hs *hs = ctx->hs;
 	u8 zero[HATLS_HASH_LEN] = {}, derived[HATLS_HASH_LEN];
 	u8 master[HATLS_HASH_LEN], fkey[HATLS_HASH_LEN], h[HATLS_HASH_LEN];
 	u8 *msg, *p;
 	int err;
 
-	err = hatls_sign_wait(ctx->cfg, &hs->sign);
-	if (err == -ERESTARTSYS)
-		return err;
+	err = hatls_sign_result(ctx->cfg, &hs->sign);
+	if (err == -EAGAIN) {
+		long left = (long)(hs->sign.deadline - jiffies);
+
+		if (left > 0) {
+			hatls_kick_later(ctx, left);
+			return -EAGAIN;
+		}
+		hatls_sign_cancel(ctx->cfg, &hs->sign);
+		/* The answer may have come in just before the cancel. */
+		err = hatls_sign_result(ctx->cfg, &hs->sign);
+		if (err == -EAGAIN)
+			err = -ETIMEDOUT;
+	}
 	if (err)
 		return hs_internal(ctx, err);
 
@@ -492,37 +517,99 @@ static int hs_server_flight(struct sock *sk, struct hatls_ctx *ctx)
 	memzero_explicit(derived, sizeof(derived));
 	memzero_explicit(master, sizeof(master));
 
-	/* One write: ServerHello, maybe ChangeCipherSpec, the encrypted rest. */
-	err = hatls_send_record(sk, ctx, TLS_CT_HANDSHAKE, hs->sh, hs->sh_len,
-				MSG_NOSIGNAL | MSG_MORE);
-	if (!err && hs->session_id_len)
-		err = hatls_send_record(sk, ctx, TLS_CT_CCS, &ccs, 1,
-					MSG_NOSIGNAL | MSG_MORE);
-	if (!err)
-		err = hatls_set_key(&ctx->tx, hs->s_hs);
-	if (!err)
-		err = hatls_send_record(sk, ctx, TLS_CT_HANDSHAKE, hs->flight,
-					hs->flight_len, MSG_NOSIGNAL);
-	if (!err)
-		err = hatls_set_key(&ctx->tx, hs->s_ap);
-	if (err) {
-		/* A half-sent flight can't be resumed. */
-		if (err == -ERESTARTSYS || err == -EINTR || err == -EAGAIN)
-			err = -ECONNABORTED;
+	hs->stage = FLIGHT_SERVER_HELLO;
+	hs->flight_off = 0;
+	ctx->state = HATLS_SEND_FLIGHT;
+	return 0;
+}
+
+/* Queues the next part of the server's flight. -ENOBUFS: the queue is full. */
+static int hs_flight_step(struct hatls_ctx *ctx, struct hatls_hs *hs)
+{
+	static const u8 ccs = 1;
+	u32 n;
+	int err;
+
+	switch (hs->stage) {
+	case FLIGHT_SERVER_HELLO:
+		err = hatls_tx_record(ctx, TLS_CT_HANDSHAKE, hs->sh, hs->sh_len);
+		if (!err)
+			hs->stage = hs->session_id_len ? FLIGHT_CCS : FLIGHT_KEYS;
 		return err;
+	case FLIGHT_CCS:
+		err = hatls_tx_record(ctx, TLS_CT_CCS, &ccs, 1);
+		if (!err)
+			hs->stage = FLIGHT_KEYS;
+		return err;
+	case FLIGHT_KEYS:
+		err = hatls_set_key(&ctx->tx, hs->s_hs);
+		if (err)
+			return hs_internal(ctx, err);
+		hs->stage = FLIGHT_ENCRYPTED;
+		return 0;
+	case FLIGHT_ENCRYPTED:
+		n = min_t(u32, hs->flight_len - hs->flight_off, HATLS_MAX_PLAIN);
+		if (!n) {
+			/* What we send from now on is application data. */
+			err = hatls_set_key(&ctx->tx, hs->s_ap);
+			if (err)
+				return hs_internal(ctx, err);
+			hs->stage = FLIGHT_DONE;
+			return 0;
+		}
+		err = hatls_tx_record(ctx, TLS_CT_HANDSHAKE,
+				      hs->flight + hs->flight_off, n);
+		if (!err)
+			hs->flight_off += n;
+		return err;
+	case FLIGHT_DONE:
+		break;
 	}
+	return 0;
+}
+
+/*
+ * Queues ServerHello, maybe ChangeCipherSpec, then EncryptedExtensions ..
+ * Finished as handshake records, as fast as TCP takes them. A flight that
+ * doesn't fit (a long certificate chain) goes on when TCP has room again.
+ */
+static int hs_send_flight(struct sock *sk, struct hatls_ctx *ctx)
+{
+	struct hatls_hs *hs = ctx->hs;
+	int err = 0;
+
+	mutex_lock(&ctx->tx_lock);
+	/* Records queued last time go first. */
+	if (ctx->tx_off != ctx->tx_end)
+		err = hatls_tx_flush(sk, ctx, MSG_MORE);
+	while (!err && hs->stage != FLIGHT_DONE) {
+		err = hs_flight_step(ctx, hs);
+		/* Full: let TCP take what is queued, then go on. */
+		if (err == -ENOBUFS)
+			err = hatls_tx_flush(sk, ctx, MSG_MORE);
+	}
+	if (!err) {
+		err = hatls_tx_flush(sk, ctx, 0);
+		/* The flight is queued: sk_write_space() pushes the rest. */
+		if (err == -EAGAIN)
+			err = 0;
+	}
+	WRITE_ONCE(ctx->tx_pending, ctx->tx_end != ctx->tx_off);
+	mutex_unlock(&ctx->tx_lock);
+	if (err)
+		return err;
 	ctx->state = HATLS_WAIT_FIN;
 	return 0;
 }
 
-static int hs_client_finished(struct sock *sk, struct hatls_ctx *ctx, int flags)
+static int hs_client_finished(struct sock *sk, struct hatls_ctx *ctx)
 {
 	struct hatls_hs *hs = ctx->hs;
 	u32 len;
 	u8 type;
 	int err;
 
-	err = hs_read_msg(sk, ctx, flags, &type, &len);
+	err = hs_read_msg(sk, ctx, &type, &len);
 	if (err)
 		return err;
 	if (type != HS_FINISHED || hs->msg_have != 4 + len)
@@ -544,53 +631,59 @@ static int hs_client_finished(struct sock *sk, struct hatls_ctx *ctx, int flags)
 static void hs_fail(struct sock *sk, struct hatls_ctx *ctx, int err)
 {
 	if (ctx->send_alert) {
-		hatls_send_alert(sk, ctx, ctx->alert, MSG_DONTWAIT);
+		mutex_lock(&ctx->tx_lock);
+		hatls_tx_alert(sk, ctx, ctx->alert);
+		mutex_unlock(&ctx->tx_lock);
 		ctx->send_alert = false;
 	}
 	pr_debug("hatls: handshake failed: %d, alert %u\n", err, ctx->alert);
 	hatls_hs_free(ctx);
 	WRITE_ONCE(ctx->err, err);
-	/* Pairs with the acquire in hatls_handshake(). */
+	/* Pairs with the acquire in hatls_wait_open() and hatls_poll(). */
 	smp_store_release(&ctx->state, HATLS_BROKEN);
 }
 
-/* Drives the handshake as far as it can go. Returns 0 once it is done. */
-int hatls_handshake(struct sock *sk, struct hatls_ctx *ctx, int flags)
+/*
+ * Runs the handshake as far as it can go without waiting: for bytes from
+ * the client, for the signer, or for room in TCP. Whichever of those comes
+ * next schedules the work, which calls this again. Called with hs_lock.
+ */
+void hatls_handshake(struct sock *sk, struct hatls_ctx *ctx)
 {
-	int err = 0;
+	int err;
 
-	/* Pairs with the release when the handshake ends. */
-	if (likely(smp_load_acquire(&ctx->state) == HATLS_OPEN))
-		return 0;
-
-	mutex_lock(&ctx->hs_lock);
-	while (!err) {
-		switch (ctx->state) {
-		case HATLS_OPEN:
-			goto out;
-		case HATLS_BROKEN:
-			err = ctx->err;
-			goto out;
-		case HATLS_WAIT_CH:
-			err = hs_client_hello(sk, ctx, flags);
-			break;
-		case HATLS_WAIT_SIGN:
-			err = hs_server_flight(sk, ctx);
-			break;
-		case HATLS_WAIT_FIN:
-			err = hs_client_finished(sk, ctx, flags);
-			break;
-		default:
-			err = -ENOTCONN;
-			goto out;
+	/* The tail of the flight, if TCP was full. */
+	if (READ_ONCE(ctx->tx_pending) && ctx->state == HATLS_WAIT_FIN) {
+		mutex_lock(&ctx->tx_lock);
+		err = hatls_tx_push(sk, ctx, 0);
+		mutex_unlock(&ctx->tx_lock);
+		if (err && err != -EAGAIN) {
+			hs_fail(sk, ctx, err);
+			return;
 		}
 	}
-	/* Out of data or interrupted: the next call picks up from here. */
-	if (err != -EAGAIN && err != -ERESTARTSYS && err != -EINTR)
+
+	do {
+		switch (ctx->state) {
+		case HATLS_WAIT_CH:
+			err = hs_client_hello(sk, ctx);
+			break;
+		case HATLS_WAIT_SIGN:
+			err = hs_signed(sk, ctx);
+			break;
+		case HATLS_SEND_FLIGHT:
+			err = hs_send_flight(sk, ctx);
+			break;
+		case HATLS_WAIT_FIN:
+			err = hs_client_finished(sk, ctx);
+			break;
+		default:
+			return;
+		}
+	} while (!err);
+
+	if (err != -EAGAIN)
 		hs_fail(sk, ctx, err);
-out:
-	mutex_unlock(&ctx->hs_lock);
-	return err;
 }
 
 /*
@@ -599,7 +692,6 @@ out:
  */
 int hatls_key_update(struct sock *sk, struct hatls_ctx *ctx, const u8 *msg, u32 len)
 {
-	static const u8 reply[] = { HS_KEY_UPDATE, 0, 0, 1, 0 };
 	u8 next[HATLS_HASH_LEN];
 	int err;
 
@@ -616,22 +708,42 @@ int hatls_key_update(struct sock *sk, struct hatls_ctx *ctx, const u8 *msg, u32 
 	hatls_expand_label(ctx->rx.secret, "traffic upd", NULL, 0, next,
 			   HATLS_HASH_LEN);
 	err = hatls_set_key(&ctx->rx, next);
+	memzero_explicit(next, sizeof(next));
 	if (err || !msg[4])
-		goto out;
+		return err;
 
-	/* update_requested: send our own KeyUpdate, then move our keys too. */
+	/*
+	 * update_requested: our own KeyUpdate goes out before our next
+	 * application data, now if TCP has room, else from sk_write_space().
+	 */
 	mutex_lock(&ctx->tx_lock);
 	if (!ctx->tx_closed) {
-		err = hatls_send_record(sk, ctx, TLS_CT_HANDSHAKE, reply,
-					sizeof(reply), MSG_NOSIGNAL);
-		if (!err) {
-			hatls_expand_label(ctx->tx.secret, "traffic upd", NULL, 0,
-					   next, HATLS_HASH_LEN);
-			err = hatls_set_key(&ctx->tx, next);
-		}
+		ctx->tx_key_update = true;
+		err = hatls_tx_push(sk, ctx, 0);
+		if (err == -EAGAIN)
+			err = 0;
 	}
 	mutex_unlock(&ctx->tx_lock);
-out:
+	return err;
+}
+
+/*
+ * Queues the KeyUpdate the peer asked for (update_not_requested) and moves
+ * our sending keys on. Called with tx_lock held and the queue empty.
+ */
+int hatls_tx_key_update(struct hatls_ctx *ctx)
+{
+	static const u8 msg[] = { HS_KEY_UPDATE, 0, 0, 1, 0 };
+	u8 next[HATLS_HASH_LEN];
+	int err;
+
+	err = hatls_tx_record(ctx, TLS_CT_HANDSHAKE, msg, sizeof(msg));
+	if (err)
+		return err;
+	ctx->tx_key_update = false;
+	hatls_expand_label(ctx->tx.secret, "traffic upd", NULL, 0, next,
+			   HATLS_HASH_LEN);
+	err = hatls_set_key(&ctx->tx, next);
 	memzero_explicit(next, sizeof(next));
 	return err;
 }
